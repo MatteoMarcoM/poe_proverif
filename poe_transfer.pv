@@ -1,0 +1,321 @@
+(* -----------------------------------------------------------------------
+Proof of Engagement - distributed version with transfer
+Protocol 1 (creation), protocol 2 (exhibition), protocol 3 (transfer)
+Author: Matilde Pettinari - Internship 2026
+
+Assumptions:
+- Client, ES, Receiver R and TP are honest
+- VPN modeled as a shared symmetric key
+- pkES is known to everyone
+- PoE = (data, h(data), pkC)
+- Blockchain modeled as publication on the public channel
+- Activity data are public
+- Transfer M = (h(PoE), pkR), signed by C with skC and published on the blockchain
+- The attacker can open sessions with the TP (dishonest user with its own VPN)
+------------------------------------------------------------------------ *)
+
+(* Setting chosen to make the search more precise,
+   in particular for the reachability query that the tool
+   "could not prove". *)
+set selFun = Nounifset.
+
+(* Public channel (Dolev-Yao) *)
+free ch : channel.
+
+(* Type declarations *)
+type pkey.                  (* Public key *)
+type skey.                  (* Private key *)
+type key.                   (* Symmetric key *)
+
+(* Symmetric encryption *)
+fun senc(bitstring, key) : bitstring.
+reduc forall m : bitstring, k : key; sdec(senc(m,k),k) = m.
+
+(* Hash function *)
+fun h(bitstring) : bitstring.
+
+(* Digital signature *)
+fun pk(skey) : pkey.
+fun sign(bitstring, skey) : bitstring.
+reduc forall m : bitstring, k : skey; checksign(sign(m,k),pk(k)) = m.
+
+(* Activity data *)
+free engagement_data : bitstring [private].
+
+(* Tags are used to model a real VPN more faithfully,
+   where the direction of each message is distinguished. The same key
+   encrypts in both directions: without tags the attacker could send
+   ES's own response back to it, and the ProVerif analysis did not terminate. *)
+(* Tags to distinguish messages between Client and ES *)
+const tagRequest : bitstring.
+const tagRef : bitstring.
+(* Tag for publishing the PoE on the blockchain *)
+const tagBC : bitstring.
+(* Tags to distinguish messages between Client and TP (and between R and TP) *)
+const tagPoE : bitstring.
+const tagChallenge : bitstring.
+const tagChallengeResponse : bitstring.
+
+(* Tags to distinguish messages between R and Client *)
+const tagTransferRequest : bitstring.
+const tagSendKey : bitstring.
+const tagSendM : bitstring.
+(* Tag for publishing the transfer on the blockchain *)
+const tagSignedM : bitstring.
+(* Tag to distinguish messages between R and TP *)
+const tagExhibition : bitstring.
+
+(* Event declarations
+   pkey = ephemeral public key (of C or of R), bitstring = TP's challenge *)
+
+(* Creation and exhibition *)
+event ClientHasRef(pkey).                          (* Client has the reference to the PoE *)
+event ESIssued(pkey).                              (* ES has issued and signed the PoE for the Client's key pkC *)
+event ClientResponseToChallenge(pkey, bitstring).  (* Client has signed the TP's challenge *)
+event TPAccepted(pkey, bitstring).                 (* TP has verified the PoE and recognized the Client as its owner *)
+
+(* Transfer *)
+event ClientTransferred(pkey, pkey).               (* C transfers the PoE: from its key pkC to the new owner's key pkR *)
+event RHasReceivedRef(pkey).                       (* R has received h(M), the reference to the transfer, from C *)
+event RRespondedToChallenge(pkey, bitstring).      (* R has signed the TP's challenge with skR *)
+event TPAcceptedR(pkey, bitstring).                (* TP has verified the transfer and recognized R as the new owner *)
+
+
+(* First actor of the protocol: the Client.
+   It represents the user of the app. Initially it holds:
+   - kCES, the VPN key shared with ES;
+   - kCTP, the VPN key shared with the TP;
+   - kCR, the VPN key shared with R;
+   - engagement_data, the data of the performed activity. *)
+let processClient(kCES : key, kCTP : key, kCR : key) =
+
+(* Protocol 1: Creation *)
+    (* Ephemeral key, fresh for each session: it links creation and exhibition *)
+    new skC : skey;
+    let pkC = pk(skC) in                     (* corresponding public key *)
+    (* Sends ES the activity data and pkC, encrypted with the VPN key kCES *)
+    out(ch, senc((tagRequest, engagement_data, pkC), kCES));
+    in(ch, refMsg : bitstring);              (* receives the reference from ES *)
+    (* Decrypts with kCES and checks the tag tagRef *)
+    let (=tagRef, ref : bitstring) = sdec(refMsg, kCES) in
+    event ClientHasRef(pkC);
+
+    (* After creation the Client can exhibit the PoE or transfer it:
+       the two options run in parallel *)
+
+    (
+(* Protocol 2: Exhibition *)
+        (* Sends the TP the reference to the PoE *)
+        out(ch, senc((tagPoE, ref), kCTP));
+        in(ch, challengeMsg : bitstring);    (* receives the challenge from the TP *)
+        (* Decrypts with kCTP and checks the tag tagChallenge *)
+        let (=tagChallenge, challenge : bitstring) = sdec(challengeMsg, kCTP) in
+        event ClientResponseToChallenge(pkC, challenge);
+        (* Signs the challenge with skC: proves it holds the private key
+           corresponding to the pkC contained in the PoE *)
+        out(ch, senc((tagChallengeResponse, sign(challenge, skC)), kCTP))
+
+    ) | (
+
+(* Protocol 3: Transfer *)
+        (* Receives from R the hash of the PoE it wants *)
+        in(ch, transferReqMsg : bitstring);
+        let (=tagTransferRequest, hPoEx : bitstring) = sdec(transferReqMsg, kCR) in
+        (* Checks that R is asking for this Client's PoE *)
+        if ref = hPoEx then
+        (* Receives from R the new owner's public key *)
+        in(ch, keyMsg : bitstring);
+        let (=tagSendKey, pkRx : pkey) = sdec(keyMsg, kCR) in
+        (* Builds M = (h(PoE), pkR) *)
+        let M = (ref, pkRx) in
+        event ClientTransferred(pkC, pkRx);
+        (* Publishes M, signed with skC, on the blockchain *)
+        out(ch, (tagSignedM, sign(M, skC), M));
+        (* Sends R the reference to M, h(M), encrypted with kCR *)
+        out(ch, senc((tagSendM, h(M)), kCR))
+    ).
+
+(* Second actor of the protocol: ES.
+   The server that certifies the activity. Initially it holds:
+   - kCES, the VPN key shared with the Client;
+   - skES, ES's private key. *)
+let processES(kCES : key, skES : skey) =
+
+(* Protocol 1: Creation *)
+    in(ch, reqMsg : bitstring);              (* receives the Client's request *)
+    (* Decrypts with kCES, checks the tag tagRequest and
+       separates the activity data from the Client's public key.
+       pkCx: received key, ES cannot know in advance whose it is. *)
+    let (=tagRequest, data : bitstring, pkCx : pkey) = sdec(reqMsg, kCES) in
+    let PoE = (data, h(data), pkCx) in       (* builds the PoE: the triple *)
+    let PoE_sign = sign(PoE, skES) in        (* signs the PoE with skES *)
+    event ESIssued(pkCx);
+    (* Computes the reference (the hash of the PoE) *)
+    let ref = h(PoE) in
+    (* Publishes the PoE on the blockchain: in clear, anyone can read it *)
+    out(ch, (tagBC, PoE_sign, PoE));
+    (* Sends the Client the reference, encrypted with kCES *)
+    out(ch, senc((tagRef, ref), kCES)).
+
+(* Third actor of the protocol: the Receiver R.
+   It represents the new owner of the PoE. Initially it holds:
+   - kCR, the VPN key shared with the Client;
+   - kRTP, the VPN key shared with the TP. *)
+let processR(kCR : key, kRTP : key) =
+
+(* Protocol 3: Transfer *)
+    (* Reads the PoE from the blockchain and sends its hash to C: it is the PoE it wants *)
+    in(ch, PoEBC : bitstring);
+    let (=tagBC, PoE_sign : bitstring, PoE : bitstring) = PoEBC in
+    out(ch, senc((tagTransferRequest, h(PoE)), kCR));
+    (* Creates the new owner's ephemeral key *)
+    new skR : skey;
+    let pkR = pk(skR) in
+    (* Sends C its public key *)
+    out(ch, senc((tagSendKey, pkR), kCR));
+    (* Receives h(M) from C *)
+    in(ch, transferRefMsg : bitstring);
+    let (=tagSendM, hashM : bitstring) = sdec(transferRefMsg, kCR) in
+    (* Check: the h(M) received from C matches the transfer of the PoE
+       it read to R's key pkR, i.e. the transfer is really meant for R *)
+    if hashM = h((h(PoE), pkR)) then
+    event RHasReceivedRef(pkR);
+
+(* Protocol 2: Exhibition of the transferred PoE *)
+    (* Sends the TP the reference to M *)
+    out(ch, senc((tagExhibition, hashM), kRTP));
+    in(ch, challengeMsg : bitstring);        (* receives the challenge from the TP *)
+    (* Decrypts with kRTP and checks the tag tagChallenge *)
+    let (=tagChallenge, challenge : bitstring) = sdec(challengeMsg, kRTP) in
+    event RRespondedToChallenge(pkR, challenge);
+    (* Signs the challenge with skR: proves it is the new owner (it holds the right private key) *)
+    out(ch, senc((tagChallengeResponse, sign(challenge, skR)), kRTP)).
+
+(* Fourth actor of the protocol: the TP.
+   The third party that checks the PoE. It can verify both the
+   original owner and the new owner, in any order: the two checks
+   run in parallel. Initially it holds:
+   - kCTP, the VPN key shared with the Client;
+   - kRTP, the VPN key shared with R;
+   - pkES, ES's public key. *)
+let processTP(kCTP : key, kRTP : key, pkES : pkey) =
+    (
+(* Protocol 2: Exhibition by the original owner *)
+        in(ch, refTPMsg : bitstring);            (* receives the reference from the Client *)
+        (* Decrypts with kCTP and checks the tag tagPoE *)
+        let (=tagPoE, refx : bitstring) = sdec(refTPMsg, kCTP) in
+        (* Reads the PoE from the blockchain *)
+        in(ch, PoEBC : bitstring);
+        (* Splits the blockchain message: checks the tag tagBC *)
+        let (=tagBC, PoE_sign : bitstring, PoE : bitstring) = PoEBC in
+        (* First check: the PoE read from the blockchain matches the Client's reference *)
+        if h(PoE) = refx then
+        (* Second check: the PoE is authentic, i.e. signed by ES *)
+        if checksign(PoE_sign, pkES) = PoE then
+        (* Extracts the Client's public key from the PoE *)
+        let (data : bitstring, hash_data : bitstring, pkCx : pkey) = PoE in
+        (* Random challenge, fresh every time: prevents replay *)
+        new challenge : bitstring;
+        out(ch, senc((tagChallenge, challenge), kCTP));     (* sends the challenge to the Client *)
+        in(ch, challengeRespMsg : bitstring);               (* receives the response *)
+        (* Decrypts with kCTP and checks the tag tagChallengeResponse *)
+        let (=tagChallengeResponse, challenge_sign : bitstring) = sdec(challengeRespMsg, kCTP) in
+        (* Third check: whoever responds holds the private key
+           corresponding to the pkCx in the PoE (prevents copying the PoE) *)
+        if checksign(challenge_sign, pkCx) = challenge then
+        event TPAccepted(pkCx, challenge)
+
+    ) | (
+
+(* Protocol 2: Exhibition of the transferred PoE (TP check on R) *)
+        (* Receives from R the reference to M *)
+        in(ch, exhMsg : bitstring);
+        let (=tagExhibition, hMx : bitstring) = sdec(exhMsg, kRTP) in
+        (* Reads M from the blockchain and checks that it is the one indicated by R *)
+        in(ch, MBC : bitstring);
+        let (=tagSignedM, M_sign : bitstring, M : bitstring) = MBC in
+        if h(M) = hMx then
+        (* Splits M into the hash of the transferred PoE and the new owner's key pkR *)
+        let (refPoE : bitstring, pkNew : pkey) = M in
+        (* Retrieves the original PoE from the blockchain *)
+        in(ch, PoEBC : bitstring);
+        let (=tagBC, PoE_sign : bitstring, PoE : bitstring) = PoEBC in
+        (* Checks that the PoE is the one referenced in the transfer M *)
+        if h(PoE) = refPoE then
+        (* Checks that the PoE is authentic, i.e. signed by ES *)
+        if checksign(PoE_sign, pkES) = PoE then
+        (* Extracts the previous owner's key pkC from the PoE *)
+        let (data : bitstring, hash_data : bitstring, pkOld : pkey) = PoE in
+        (* Checks that the transfer M is signed by the previous owner (pkC) *)
+        if checksign(M_sign, pkOld) = M then
+        (* If all checks succeed, challenges R with respect to pkR *)
+        new challenge : bitstring;
+        out(ch, senc((tagChallenge, challenge), kRTP));     (* sends the challenge to R *)
+        in(ch, challengeRespMsg : bitstring);               (* receives the response *)
+        (* Decrypts with kRTP and checks the tag tagChallengeResponse *)
+        let (=tagChallengeResponse, challenge_sign : bitstring) = sdec(challengeRespMsg, kRTP) in
+        (* Checks that whoever responds holds the private key corresponding to pkR *)
+        if checksign(challenge_sign, pkNew) = challenge then
+        event TPAcceptedR(pkNew, challenge)
+    ).
+
+(* Queries *)
+(* Sanity checks: the protocols can be completed (expected false) *)
+query k : pkey; event(ClientHasRef(k)).
+query k : pkey, c : bitstring; event(TPAccepted(k, c)).
+query k : pkey, c : bitstring; event(TPAcceptedR(k, c)).
+
+(* Authentication of creation: if the Client has the reference,
+   ES really issued a PoE for the Client's key *)
+query k : pkey; event(ClientHasRef(k)) ==> event(ESIssued(k)).
+
+(* Exhibition by the original owner: if the TP accepts,
+   it is the owner of key k who responded to the challenge *)
+query k : pkey, c : bitstring; event(TPAccepted(k, c)) ==> event(ClientResponseToChallenge(k, c)).
+(* ...and it is the same Client as in the creation *)
+query k : pkey, c : bitstring; event(TPAccepted(k, c)) ==> event(ClientHasRef(k)).
+(* Injective authentication: each TP acceptance corresponds to a
+   distinct Client response, no replay attack *)
+query k : pkey, c : bitstring; inj-event(TPAccepted(k, c)) ==> inj-event(ClientResponseToChallenge(k, c)).
+
+(* Transfer, R's side: if R has received the reference to the transfer,
+   an owner really transferred the PoE to it *)
+query k : pkey, o : pkey; event(RHasReceivedRef(k)) ==> event(ClientTransferred(o, k)).
+(* Transfer: if the TP accepts the new owner k,
+   it is really the owner of k who responded to the challenge *)
+query k : pkey, c : bitstring; event(TPAcceptedR(k, c)) ==> event(RRespondedToChallenge(k, c)).
+(* Transfer: if the TP accepts the new owner k,
+   an owner really transferred the PoE to it *)
+query k : pkey, c : bitstring, o : pkey; event(TPAcceptedR(k, c)) ==> event(ClientTransferred(o, k)).
+(* Injective authentication: each TP acceptance corresponds to a
+   distinct response from R, no replay attack *)
+query k : pkey, c : bitstring; inj-event(TPAcceptedR(k, c)) ==> inj-event(RRespondedToChallenge(k, c)).
+
+(* Main process *)
+process
+    new skES : skey;                         (* ES creates its private key *)
+    out(ch, pk(skES));                       (* The public key is known to everyone, including the attacker *)
+    (
+        (* Unbounded sessions in parallel *)
+        !(
+            new kCES : key;                  (* Client-ES VPN key *)
+            new kCTP : key;                  (* Client-TP VPN key *)
+            new kCR : key;                   (* Client-R VPN key *)
+            new kRTP : key;                  (* R-TP VPN key *)
+            (* The actors run in parallel and share the session keys *)
+            (   processClient(kCES, kCTP, kCR)
+              | processES(kCES, skES)
+              | processR(kCR, kRTP)
+              | processTP(kCTP, kRTP, pk(skES)) )
+        )
+        (* TP sessions with the attacker: a dishonest user who talks
+           to the TP over its own VPNs, whose keys it knows, both as
+           original owner and as new owner *)
+      | !(
+            new kAtt : key;                  (* attacker's VPN with the TP, as original owner *)
+            new kAtt2 : key;                 (* attacker's VPN with the TP, as new owner *)
+            out(ch, kAtt);                   (* the attacker knows them *)
+            out(ch, kAtt2);
+            processTP(kAtt, kAtt2, pk(skES))
+        )
+    )
